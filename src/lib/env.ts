@@ -59,52 +59,71 @@ function parseDatabaseMetadata(connectionString: string): {
 }
 
 function buildConfiguredDatabases(): DatabaseTargetConfig[] {
-  const rawDb1 =
+  const numberedEntries = new Map<number, string>();
+
+  const primaryUrl =
     readEnvValue("DATABASE_URL").trim() || readEnvValue("DATABASE_URL_1").trim();
-  const rawDb2 = readEnvValue("DATABASE_URL_2").trim();
+  if (primaryUrl) {
+    numberedEntries.set(1, primaryUrl);
+  }
 
-  const customLabel1 =
-    readEnvValue("DATABASE_LABEL_1").trim() ||
-    readEnvValue("DATABASE_LABEL").trim();
-  const customLabel2 = readEnvValue("DATABASE_LABEL_2").trim();
+  for (const [key, value] of Object.entries(process.env)) {
+    const match = /^DATABASE_URL_(\d+)$/.exec(key);
+    if (!match) continue;
+    const slot = Number(match[1]);
+    if (!Number.isInteger(slot) || slot < 1) continue;
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (!trimmed) continue;
+    if (!numberedEntries.has(slot)) {
+      numberedEntries.set(slot, trimmed);
+    }
+  }
 
+  const sortedSlots = Array.from(numberedEntries.keys()).sort((a, b) => a - b);
   const targets: DatabaseTargetConfig[] = [];
+  const hasCustomLabel = new Map<DatabaseId, boolean>();
 
-  if (rawDb1) {
-    const meta = parseDatabaseMetadata(rawDb1);
+  for (const slot of sortedSlots) {
+    const connectionString = numberedEntries.get(slot);
+    if (!connectionString) continue;
+
+    const id: DatabaseId = `db${slot}`;
+    const meta = parseDatabaseMetadata(connectionString);
+    const customLabel =
+      readEnvValue(`DATABASE_LABEL_${slot}`).trim() ||
+      (slot === 1 ? readEnvValue("DATABASE_LABEL").trim() : "");
+
+    hasCustomLabel.set(id, Boolean(customLabel));
     targets.push({
-      id: "db1",
-      label: customLabel1 || meta.database || "Primary DB",
-      connectionString: rawDb1,
+      id,
+      label: customLabel || meta.database || `DB ${slot}`,
+      connectionString,
       ...meta,
     });
   }
 
-  if (rawDb2) {
-    const meta = parseDatabaseMetadata(rawDb2);
-    targets.push({
-      id: "db2",
-      label: customLabel2 || meta.database || "Secondary DB",
-      connectionString: rawDb2,
-      ...meta,
-    });
+  // Disambiguate automatically when multiple databases share the same derived label
+  const labelCounts = new Map<string, number>();
+  for (const target of targets) {
+    labelCounts.set(target.label, (labelCounts.get(target.label) ?? 0) + 1);
   }
 
-  // Disambiguate automatically when both databases share the same derived label
-  if (targets.length === 2 && targets[0].label === targets[1].label) {
-    if (!customLabel1) {
-      targets[0].label = targets[0].host
-        ? `${targets[0].label} (${targets[0].host})`
-        : `${targets[0].label} #1`;
+  for (const target of targets) {
+    if ((labelCounts.get(target.label) ?? 0) > 1 && !hasCustomLabel.get(target.id)) {
+      const slotNum = target.id.replace(/^db/, "");
+      target.label = target.host
+        ? `${target.label} (${target.host})`
+        : `${target.label} #${slotNum}`;
     }
-    if (!customLabel2) {
-      targets[1].label = targets[1].host
-        ? `${targets[1].label} (${targets[1].host})`
-        : `${targets[1].label} #2`;
-    }
-    if (targets[0].label === targets[1].label) {
-      if (!customLabel1) targets[0].label = `${targets[0].label} #1`;
-      if (!customLabel2) targets[1].label = `${targets[1].label} #2`;
+  }
+
+  const finalCounts = new Map<string, number>();
+  for (const target of targets) {
+    const seen = finalCounts.get(target.label) ?? 0;
+    finalCounts.set(target.label, seen + 1);
+    if (seen > 0 && !hasCustomLabel.get(target.id)) {
+      const slotNum = target.id.replace(/^db/, "");
+      target.label = `${target.label} #${slotNum}`;
     }
   }
 
@@ -114,10 +133,7 @@ function buildConfiguredDatabases(): DatabaseTargetConfig[] {
 export function getEnvStatus(): PgsaEnvStatus {
   const missing: PgsaRequiredEnvVarName[] = [];
 
-  const hasPrimaryDb =
-    readEnvValue("DATABASE_URL").trim().length > 0 ||
-    readEnvValue("DATABASE_URL_1").trim().length > 0;
-  if (!hasPrimaryDb) {
+  if (buildConfiguredDatabases().length === 0) {
     missing.push("DATABASE_URL");
   }
 

@@ -1,4 +1,4 @@
-export type DatabaseId = "db1" | "db2";
+export type DatabaseId = string;
 
 export interface DatabaseTargetSummary {
   id: DatabaseId;

@@ -108,7 +108,7 @@ function getPoolMap(): Map<DatabaseId, CachedPoolEntry> {
   return globalForPg[POOL_KEY];
 }
 
-function getPool(dbId: DatabaseId = "db1"): Pool {
+function getPool(dbId?: DatabaseId): Pool {
   const { id, connectionString } = getDatabaseConfig(dbId);
   const poolMap = getPoolMap();
   const cached = poolMap.get(id);

@@ -772,8 +772,9 @@ export function PgsaWorkbench({
                       <>
                         <DropdownMenuSeparator />
                         <div className="px-2 py-1.5 text-[11px] text-zinc-500">
-                          Set <code className="font-mono text-zinc-700">DATABASE_URL_2</code> in{" "}
-                          <code className="font-mono text-zinc-700">.env</code> to connect a second DB.
+                          Set <code className="font-mono text-zinc-700">DATABASE_URL_2</code> (and{" "}
+                          <code className="font-mono text-zinc-700">DATABASE_URL_3</code>, etc.) in{" "}
+                          <code className="font-mono text-zinc-700">.env</code> to add more databases.
                         </div>
                       </>
                     )}

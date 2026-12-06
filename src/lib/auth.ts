@@ -6,7 +6,12 @@ import {
 } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { getEnvConfig, getEnvStatus } from "@/lib/env";
+import {
+  getConfiguredDatabases,
+  getEnvConfig,
+  getEnvStatus,
+} from "@/lib/env";
+import type { DatabaseId } from "@/types/postgres";
 
 export interface PgsaSession {
   username: string;
@@ -15,6 +20,7 @@ export interface PgsaSession {
 }
 
 const SESSION_COOKIE_NAME = "pgsa_session";
+const ACTIVE_DB_COOKIE_NAME = "pgsa_active_db";
 const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
 const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_SECONDS * 1000;
 const FUTURE_CLOCK_SKEW_MS = 60_000;
@@ -212,11 +218,12 @@ function safeEqualStrings(left: string, right: string): boolean {
 }
 
 function deriveSigningKey(): Buffer {
-  const { databaseUrl, username, password } = getEnvConfig();
-  return createHash("sha256")
-    .update("pgsa:session:v1:")
-    .update(databaseUrl)
-    .update("\0")
+  const { databases, username, password } = getEnvConfig();
+  const hasher = createHash("sha256").update("pgsa:session:v1:");
+  for (const db of databases) {
+    hasher.update(db.id).update("=").update(db.connectionString).update("\0");
+  }
+  return hasher
     .update(username)
     .update("\0")
     .update(password)
@@ -438,5 +445,39 @@ export async function clearSessionCookie(): Promise<void> {
     secure: await shouldUseSecureCookie(),
     path: "/",
     maxAge: 0,
+  });
+
+  cookieStore.set(ACTIVE_DB_COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: await shouldUseSecureCookie(),
+    path: "/",
+    maxAge: 0,
+  });
+}
+
+export async function getActiveDatabaseId(): Promise<DatabaseId> {
+  const configured = getConfiguredDatabases();
+  if (configured.length === 0) {
+    return "db1";
+  }
+
+  const cookieStore = await cookies();
+  const requested = cookieStore.get(ACTIVE_DB_COOKIE_NAME)?.value;
+  if (requested && configured.some((db) => db.id === requested)) {
+    return requested as DatabaseId;
+  }
+
+  return configured[0].id;
+}
+
+export async function setActiveDatabaseCookie(dbId: DatabaseId): Promise<void> {
+  const cookieStore = await cookies();
+  cookieStore.set(ACTIVE_DB_COOKIE_NAME, dbId, {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: await shouldUseSecureCookie(),
+    path: "/",
+    maxAge: SESSION_MAX_AGE_SECONDS,
   });
 }

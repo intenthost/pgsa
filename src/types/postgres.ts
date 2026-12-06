@@ -1,3 +1,20 @@
+export type DatabaseId = "db1" | "db2";
+
+export interface DatabaseTargetSummary {
+  id: DatabaseId;
+  label: string;
+  database?: string;
+  host?: string;
+  port?: string;
+  sslMode?: string;
+}
+
+export interface DatabaseHealthStatus extends DatabaseTargetSummary {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
 export type PostgresScalar = string | number | boolean | null;
 
 export type PostgresJsonObject = {

@@ -1,5 +1,5 @@
 import { io } from "next/cache";
-import { getSession } from "@/lib/auth";
+import { getActiveDatabaseId, getSession } from "@/lib/auth";
 import { generatePostgresBackup } from "@/lib/db";
 import type { BackupOptions } from "@/types/postgres";
 
@@ -113,6 +113,7 @@ export async function POST(request: Request) {
     format: raw.format === "json" ? "json" : "sql",
   };
 
-  const backup = await generatePostgresBackup(options);
+  const activeDbId = await getActiveDatabaseId();
+  const backup = await generatePostgresBackup(options, activeDbId);
   return buildBackupHttpResponse(options, backup);
 }

@@ -1,20 +1,33 @@
 import { Suspense } from "react";
 import { io } from "next/cache";
 import { PgsaWorkbench, type ConnectionMeta } from "@/components/pgsa-workbench";
-import { requireSession } from "@/lib/auth";
+import { getActiveDatabaseId, requireSession } from "@/lib/auth";
 import {
   browseTableRows,
   executePostgresQuery,
   fetchSchemaCatalog,
+  pingAllDatabases,
 } from "@/lib/db";
-import { getEnvConfig, getEnvStatus } from "@/lib/env";
-import type { QueryExecutionResult, QueryTab, TableSchema } from "@/types/postgres";
+import {
+  getConfiguredDatabaseSummaries,
+  getDatabaseConfig,
+  getEnvStatus,
+} from "@/lib/env";
+import type {
+  DatabaseId,
+  QueryExecutionResult,
+  QueryTab,
+  TableSchema,
+} from "@/types/postgres";
 
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-function extractSafeConnectionMeta(sessionUsername: string): ConnectionMeta {
+function extractSafeConnectionMeta(
+  sessionUsername: string,
+  activeDbId: DatabaseId
+): ConnectionMeta {
   const meta: ConnectionMeta = {
     sessionUser: sessionUsername,
   };
@@ -24,23 +37,12 @@ function extractSafeConnectionMeta(sessionUsername: string): ConnectionMeta {
   }
 
   try {
-    const { databaseUrl } = getEnvConfig();
-    const parsed = new URL(databaseUrl);
-    const dbName = parsed.pathname.replace(/^\/+/, "");
-
-    if (parsed.hostname) {
-      meta.host = parsed.hostname;
-    }
-    if (parsed.port) {
-      meta.port = parsed.port;
-    }
-    if (dbName) {
-      meta.database = decodeURIComponent(dbName);
-    }
-    const sslMode = parsed.searchParams.get("sslmode");
-    if (sslMode) {
-      meta.sslMode = sslMode;
-    }
+    const db = getDatabaseConfig(activeDbId);
+    meta.label = db.label;
+    meta.host = db.host;
+    meta.port = db.port;
+    meta.database = db.database;
+    meta.sslMode = db.sslMode;
   } catch {
     // Keep partial metadata if DATABASE_URL is not a standard URL
   }
@@ -166,8 +168,13 @@ async function WorkbenchLoader() {
   await io();
 
   const session = await requireSession();
-  const connectionMeta = extractSafeConnectionMeta(session.username);
-  const catalogResult = await fetchSchemaCatalog();
+  const activeDbId = await getActiveDatabaseId();
+  const databases = getConfiguredDatabaseSummaries();
+  const connectionMeta = extractSafeConnectionMeta(session.username, activeDbId);
+  const [catalogResult, databaseStatuses] = await Promise.all([
+    fetchSchemaCatalog(activeDbId),
+    pingAllDatabases(),
+  ]);
 
   const sessionInfoSql =
     "SELECT version(), current_database(), current_user;";
@@ -177,13 +184,16 @@ async function WorkbenchLoader() {
     const initialSql = `SELECT * FROM ${quoteIdentifier(firstTable.schema)}.${quoteIdentifier(firstTable.name)} LIMIT 50;`;
 
     const [initialResult, serverInfoResult] = await Promise.all([
-      browseTableRows({
-        schema: firstTable.schema,
-        table: firstTable.name,
-        page: 1,
-        pageSize: 50,
-      }),
-      executePostgresQuery(sessionInfoSql),
+      browseTableRows(
+        {
+          schema: firstTable.schema,
+          table: firstTable.name,
+          page: 1,
+          pageSize: 50,
+        },
+        activeDbId
+      ),
+      executePostgresQuery(sessionInfoSql, activeDbId),
     ]);
 
     const syncedCatalog: TableSchema[] = catalogResult.tables.map((tbl, idx) =>
@@ -217,16 +227,23 @@ async function WorkbenchLoader() {
 
     return (
       <PgsaWorkbench
+        key={activeDbId}
         initialTabs={initialTabs}
         schemaCatalog={syncedCatalog}
         initialResult={initialResult}
         connectionMeta={connectionMeta}
+        activeDbId={activeDbId}
+        databases={databases}
+        initialDatabaseStatuses={databaseStatuses}
       />
     );
   }
 
   if (catalogResult.ok) {
-    const initialResult = await executePostgresQuery(sessionInfoSql);
+    const initialResult = await executePostgresQuery(
+      sessionInfoSql,
+      activeDbId
+    );
     const infoRow = initialResult.ok ? initialResult.rows[0] : undefined;
     if (infoRow) {
       if (typeof infoRow.current_database === "string") {
@@ -252,10 +269,14 @@ async function WorkbenchLoader() {
 
     return (
       <PgsaWorkbench
+        key={activeDbId}
         initialTabs={initialTabs}
         schemaCatalog={[]}
         initialResult={initialResult}
         connectionMeta={connectionMeta}
+        activeDbId={activeDbId}
+        databases={databases}
+        initialDatabaseStatuses={databaseStatuses}
       />
     );
   }
@@ -280,6 +301,7 @@ async function WorkbenchLoader() {
 
   return (
     <PgsaWorkbench
+      key={activeDbId}
       initialTabs={initialTabs}
       schemaCatalog={[]}
       initialResult={emptyResult}
@@ -288,6 +310,9 @@ async function WorkbenchLoader() {
         "Unable to load PostgreSQL schema catalog. Check DATABASE_URL and database connectivity."
       }
       connectionMeta={connectionMeta}
+      activeDbId={activeDbId}
+      databases={databases}
+      initialDatabaseStatuses={databaseStatuses}
     />
   );
 }

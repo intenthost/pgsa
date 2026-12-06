@@ -65,6 +65,10 @@ cp .env.example .env
 
 ```dotenv
 DATABASE_URL="postgresql://<user>:<password>@<host>:5432/<database>"
+# Optional second PostgreSQL database (both connect; switch in UI):
+# DATABASE_URL_2="postgresql://<user>:<password>@<host>:5432/<database_2>"
+# DATABASE_LABEL_1="Primary"
+# DATABASE_LABEL_2="Secondary"
 PGSA_USERNAME="<admin-username>"
 PGSA_PASSWORD="<strong-password>"
 

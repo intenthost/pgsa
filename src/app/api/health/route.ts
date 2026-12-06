@@ -1,6 +1,6 @@
 import { io } from "next/cache";
-import { getSession } from "@/lib/auth";
-import { pingPostgres } from "@/lib/db";
+import { getActiveDatabaseId, getSession } from "@/lib/auth";
+import { pingAllDatabases } from "@/lib/db";
 import { getEnvStatus } from "@/lib/env";
 
 export async function GET() {
@@ -26,14 +26,20 @@ export async function GET() {
 
   const envStatus = getEnvStatus();
   const envConfigured = envStatus.configured;
-  const dbConnected = envConfigured ? (await pingPostgres()).ok : false;
+  const activeDbId = await getActiveDatabaseId();
+  const databases = envConfigured ? await pingAllDatabases() : [];
+  const activeHealth =
+    databases.find((db) => db.id === activeDbId) ?? databases[0];
+  const dbConnected = activeHealth ? activeHealth.ok : false;
 
   return Response.json(
     {
       ok: true,
       stack: "pgsa-ultra-lean",
       envConfigured,
+      activeDbId,
       dbConnected,
+      databases,
       timestamp,
     },
     {

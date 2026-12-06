@@ -14,10 +14,12 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import {
   Activity01Icon,
   Alert02Icon,
+  ArrowDown01Icon,
   BracesIcon,
   Cancel01Icon,
   CommandIcon,
   Copy01Icon,
+  Database02Icon,
   DatabaseExportIcon,
   GridTableIcon,
   HierarchyIcon,
@@ -35,6 +37,7 @@ import {
   browseTableAction,
   logoutAction,
   runSqlQueryAction,
+  switchDatabaseAction,
 } from "@/app/actions";
 import { JsonbViewer, formatJsonb } from "@/components/jsonb-viewer";
 import { ActivityStatsView } from "@/components/studio/activity-stats-view";
@@ -84,6 +87,8 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
   DropdownMenuTrigger,
@@ -111,6 +116,9 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type {
+  DatabaseHealthStatus,
+  DatabaseId,
+  DatabaseTargetSummary,
   QueryExecutionResult,
   QueryTab,
   TableSchema,
@@ -118,6 +126,7 @@ import type {
 
 export interface ConnectionMeta {
   sessionUser: string;
+  label?: string;
   database?: string;
   dbUser?: string;
   host?: string;
@@ -132,6 +141,9 @@ export interface PgsaWorkbenchProps {
   initialResult: QueryExecutionResult;
   catalogError?: string;
   connectionMeta: ConnectionMeta;
+  activeDbId: DatabaseId;
+  databases: DatabaseTargetSummary[];
+  initialDatabaseStatuses?: DatabaseHealthStatus[];
 }
 
 type StudioView = "tables" | "sql" | "visualizer" | "backup" | "activity";
@@ -149,7 +161,9 @@ interface HealthResponse {
   ok: boolean;
   stack: string;
   envConfigured?: boolean;
+  activeDbId?: DatabaseId;
   dbConnected?: boolean;
+  databases?: DatabaseHealthStatus[];
   timestamp: string;
 }
 
@@ -158,6 +172,7 @@ interface HealthState {
   stack?: string;
   envConfigured?: boolean;
   dbConnected?: boolean;
+  databases?: DatabaseHealthStatus[];
   timestamp?: string;
   latencyMs?: number;
   error?: string;
@@ -208,6 +223,7 @@ async function fetchHealthStatus(signal?: AbortSignal): Promise<HealthState> {
       stack: payload.stack,
       envConfigured: payload.envConfigured,
       dbConnected: payload.dbConnected,
+      databases: payload.databases,
       timestamp: payload.timestamp,
       latencyMs,
     };
@@ -228,6 +244,9 @@ export function PgsaWorkbench({
   initialResult,
   catalogError,
   connectionMeta,
+  activeDbId,
+  databases,
+  initialDatabaseStatuses,
 }: PgsaWorkbenchProps) {
   const router = useRouter();
   const requestSeqRef = useRef<number>(0);
@@ -269,9 +288,23 @@ export function PgsaWorkbench({
 
   const [schemaInspector, setSchemaInspector] =
     useState<SchemaInspectorState | null>(null);
-  const [health, setHealth] = useState<HealthState>({ status: "checking" });
+  const [health, setHealth] = useState<HealthState>(() => {
+    const activeStatus = initialDatabaseStatuses?.find(
+      (db) => db.id === activeDbId
+    );
+    if (!initialDatabaseStatuses || initialDatabaseStatuses.length === 0) {
+      return { status: "checking" };
+    }
+    return {
+      status: activeStatus?.ok ? "healthy" : "degraded",
+      dbConnected: activeStatus?.ok,
+      databases: initialDatabaseStatuses,
+      latencyMs: activeStatus?.latencyMs,
+    };
+  });
 
   const [isBrowsing, startBrowseTransition] = useTransition();
+  const [isSwitchingDb, startSwitchDbTransition] = useTransition();
   const [isSigningOut, startSignOutTransition] = useTransition();
 
   const activeTable = useMemo<TableSchema | null>(() => {
@@ -510,7 +543,56 @@ export function PgsaWorkbench({
     });
   }, []);
 
-  const activeDbName = connectionMeta.database ?? "PostgreSQL";
+  const dbStatusById = useMemo(() => {
+    const map = new Map<DatabaseId, DatabaseHealthStatus>();
+    for (const status of health.databases ?? initialDatabaseStatuses ?? []) {
+      map.set(status.id, status);
+    }
+    return map;
+  }, [health.databases, initialDatabaseStatuses]);
+
+  const activeDbSummary = useMemo(
+    () => databases.find((db) => db.id === activeDbId) ?? databases[0],
+    [activeDbId, databases]
+  );
+
+  const otherDbSummary = useMemo(
+    () => databases.find((db) => db.id !== activeDbId) ?? null,
+    [activeDbId, databases]
+  );
+
+  const handleSwitchDatabase = useCallback(
+    (nextDbId: DatabaseId) => {
+      if (nextDbId === activeDbId || isSwitchingDb) return;
+      const target = databases.find((db) => db.id === nextDbId);
+      startSwitchDbTransition(async () => {
+        try {
+          const res = await switchDatabaseAction(nextDbId);
+          if (!res.ok) {
+            toast.error("Failed to switch database", {
+              description: res.error ?? "Database target unavailable.",
+            });
+            return;
+          }
+          toast.success(`Switched to ${target?.label ?? nextDbId}`, {
+            description: target?.database
+              ? `${target.database}${target.host ? ` · ${target.host}` : ""}`
+              : undefined,
+          });
+          router.refresh();
+        } catch (err) {
+          toast.error("Failed to switch database", {
+            description:
+              err instanceof Error ? err.message : "Server action failed.",
+          });
+        }
+      });
+    },
+    [activeDbId, databases, isSwitchingDb, router]
+  );
+
+  const activeDbName =
+    activeDbSummary?.label ?? connectionMeta.label ?? connectionMeta.database ?? "PostgreSQL";
 
   const statusDotClass = cn(
     "size-1.5 shrink-0 rounded-full",
@@ -585,8 +667,121 @@ export function PgsaWorkbench({
             </Tabs>
           </div>
 
-          {/* Right: ⌘K Quick Jump + Health Popover + User Menu */}
+          {/* Right: DB Switcher + ⌘K Quick Jump + Health Popover + User Menu */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {databases.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isSwitchingDb}
+                      aria-label="Switch active PostgreSQL database"
+                      className="max-w-44 gap-1.5 text-foreground"
+                    />
+                  }
+                >
+                  <span className={statusDotClass} />
+                  <HugeiconsIcon
+                    icon={Database02Icon}
+                    data-icon="inline-start"
+                    className="text-zinc-600"
+                  />
+                  <span className="truncate text-xs font-medium">
+                    {isSwitchingDb ? "Switching…" : activeDbName}
+                  </span>
+                  {databases.length > 1 && (
+                    <HugeiconsIcon
+                      icon={ArrowDown01Icon}
+                      className="size-3.5 shrink-0 text-zinc-500"
+                    />
+                  )}
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-72">
+                  <DropdownMenuGroup>
+                    <DropdownMenuLabel className="flex items-center justify-between text-xs">
+                      <span>Databases ({databases.length})</span>
+                      <span className="font-mono text-[10px] font-normal text-zinc-500">
+                        .env
+                      </span>
+                    </DropdownMenuLabel>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuRadioGroup
+                      value={activeDbId}
+                      onValueChange={(value) =>
+                        handleSwitchDatabase(value as DatabaseId)
+                      }
+                    >
+                      {databases.map((db, idx) => {
+                        const dbStatus = dbStatusById.get(db.id);
+                        const dotColor =
+                          dbStatus?.ok === true
+                            ? "bg-emerald-500"
+                            : dbStatus?.ok === false
+                              ? "bg-rose-500"
+                              : "bg-amber-500";
+                        return (
+                          <DropdownMenuRadioItem
+                            key={db.id}
+                            value={db.id}
+                            disabled={isSwitchingDb}
+                            className="items-start py-2"
+                          >
+                            <span
+                              className={cn(
+                                "mt-1.5 size-1.5 shrink-0 rounded-full",
+                                dotColor
+                              )}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-xs font-medium text-foreground">
+                                  {db.label}
+                                </span>
+                                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-zinc-600">
+                                  DB {idx + 1}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-zinc-500">
+                                <span className="truncate">
+                                  {db.host
+                                    ? db.port
+                                      ? `${db.host}:${db.port}`
+                                      : db.host
+                                    : db.database ?? db.id}
+                                </span>
+                                {dbStatus?.ok && dbStatus.latencyMs !== undefined && (
+                                  <span className="shrink-0 tabular-nums text-emerald-700">
+                                    · {dbStatus.latencyMs}ms
+                                  </span>
+                                )}
+                                {dbStatus?.ok === false && (
+                                  <span className="shrink-0 text-rose-600">
+                                    · Offline
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </DropdownMenuRadioItem>
+                        );
+                      })}
+                    </DropdownMenuRadioGroup>
+                    {databases.length === 1 && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <div className="px-2 py-1.5 text-[11px] text-zinc-500">
+                          Set <code className="font-mono text-zinc-700">DATABASE_URL_2</code> in{" "}
+                          <code className="font-mono text-zinc-700">.env</code> to connect a second DB.
+                        </div>
+                      </>
+                    )}
+                  </DropdownMenuGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+
             <Button
               type="button"
               variant="outline"
@@ -706,6 +901,60 @@ export function PgsaWorkbench({
                   </div>
                 </div>
 
+                {databases.length > 1 && (
+                  <div className="flex flex-col gap-1.5 rounded-md border border-border bg-white p-2 text-xs">
+                    <div className="px-0.5 text-[11px] font-medium text-zinc-500">
+                      Configured Connections
+                    </div>
+                    {databases.map((db) => {
+                      const status = dbStatusById.get(db.id);
+                      const isCurrent = db.id === activeDbId;
+                      return (
+                        <div
+                          key={db.id}
+                          className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-zinc-50"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "size-1.5 shrink-0 rounded-full",
+                                status?.ok === true
+                                  ? "bg-emerald-500"
+                                  : status?.ok === false
+                                    ? "bg-rose-500"
+                                    : "bg-amber-500"
+                              )}
+                            />
+                            <span className="truncate font-medium text-foreground">
+                              {db.label}
+                            </span>
+                            {status?.latencyMs !== undefined && status.ok && (
+                              <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
+                                {status.latencyMs}ms
+                              </span>
+                            )}
+                          </div>
+                          {isCurrent ? (
+                            <span className="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-700">
+                              Active
+                            </span>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              disabled={isSwitchingDb}
+                              onClick={() => handleSwitchDatabase(db.id)}
+                            >
+                              Switch
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <Button
                   type="button"
                   variant="outline"
@@ -780,6 +1029,19 @@ export function PgsaWorkbench({
               <span className="text-amber-900">{catalogError}</span>
             </div>
             <div className="flex items-center gap-1.5">
+              {otherDbSummary && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={isSwitchingDb}
+                  onClick={() => handleSwitchDatabase(otherDbSummary.id)}
+                  className="bg-white"
+                >
+                  <HugeiconsIcon icon={Database02Icon} data-icon="inline-start" />
+                  <span>Switch to {otherDbSummary.label}</span>
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="outline"
@@ -1149,6 +1411,37 @@ export function PgsaWorkbench({
                           <CommandShortcut className="tabular-nums">
                             {table.rowEstimate.toLocaleString()}
                           </CommandShortcut>
+                        </CommandItem>
+                      );
+                    })}
+                  </CommandGroup>
+                </>
+              )}
+
+              {databases.length > 1 && (
+                <>
+                  <CommandSeparator />
+                  <CommandGroup heading="Databases">
+                    {databases.map((db, idx) => {
+                      const isCurrent = db.id === activeDbId;
+                      return (
+                        <CommandItem
+                          key={db.id}
+                          value={`database switch ${db.label} ${db.database ?? ""} ${db.host ?? ""}`}
+                          onSelect={() => {
+                            setIsCommandOpen(false);
+                            if (!isCurrent) {
+                              handleSwitchDatabase(db.id);
+                            }
+                          }}
+                        >
+                          <HugeiconsIcon icon={Database02Icon} />
+                          <span className="truncate">
+                            {isCurrent
+                              ? `${db.label} (Active)`
+                              : `Switch to ${db.label}`}
+                          </span>
+                          <CommandShortcut>DB {idx + 1}</CommandShortcut>
                         </CommandItem>
                       );
                     })}

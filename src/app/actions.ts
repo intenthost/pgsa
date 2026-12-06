@@ -1,13 +1,16 @@
 "use server";
 
+import { refresh } from "next/cache";
 import { redirect } from "next/navigation";
 import {
   checkLoginRateLimit,
   clearLoginFailures,
   clearSessionCookie,
   createSessionCookie,
+  getActiveDatabaseId,
   recordLoginFailure,
   requireSession,
+  setActiveDatabaseCookie,
   verifyCredentials,
 } from "@/lib/auth";
 import {
@@ -22,11 +25,13 @@ import {
   signalPostgresBackend,
   updatePostgresCell,
 } from "@/lib/db";
+import { getConfiguredDatabases } from "@/lib/env";
 import type {
   ActivityAndStatsPayload,
   BackupOptions,
   BackupResult,
   BrowseTableInput,
+  DatabaseId,
   PostgresRow,
   PostgresValue,
   QueryExecutionResult,
@@ -86,10 +91,35 @@ export async function logoutAction(): Promise<never> {
   redirect("/login");
 }
 
+export async function switchDatabaseAction(
+  dbId: DatabaseId
+): Promise<{ ok: boolean; activeDbId: DatabaseId; error?: string }> {
+  await requireSession();
+
+  const configured = getConfiguredDatabases();
+  const target = configured.find((db) => db.id === dbId);
+  if (!target) {
+    return {
+      ok: false,
+      activeDbId: await getActiveDatabaseId(),
+      error: `Database "${dbId}" is not configured in .env.`,
+    };
+  }
+
+  await setActiveDatabaseCookie(target.id);
+  refresh();
+
+  return {
+    ok: true,
+    activeDbId: target.id,
+  };
+}
+
 export async function runSqlQueryAction(
   sql: string
 ): Promise<QueryExecutionResult> {
   await requireSession();
+  const activeDbId = await getActiveDatabaseId();
 
   if (typeof sql !== "string") {
     return {
@@ -115,14 +145,15 @@ export async function runSqlQueryAction(
     };
   }
 
-  return executePostgresQuery(sql);
+  return executePostgresQuery(sql, activeDbId);
 }
 
 export async function browseTableAction(
   input: BrowseTableInput
 ): Promise<QueryExecutionResult> {
   await requireSession();
-  return browseTableRows(input);
+  const activeDbId = await getActiveDatabaseId();
+  return browseTableRows(input, activeDbId);
 }
 
 export async function updateTableCellAction(input: {
@@ -132,7 +163,8 @@ export async function updateTableCellAction(input: {
   value: PostgresValue;
 }): Promise<{ ok: boolean; error?: string; value?: PostgresValue }> {
   await requireSession();
-  return updatePostgresCell(input);
+  const activeDbId = await getActiveDatabaseId();
+  return updatePostgresCell(input, activeDbId);
 }
 
 export async function insertTableRowAction(input: {
@@ -140,7 +172,8 @@ export async function insertTableRowAction(input: {
   values: Record<string, PostgresValue | undefined>;
 }): Promise<{ ok: boolean; row?: PostgresRow; error?: string }> {
   await requireSession();
-  return insertPostgresRow(input);
+  const activeDbId = await getActiveDatabaseId();
+  return insertPostgresRow(input, activeDbId);
 }
 
 export async function deleteTableRowsAction(input: {
@@ -148,19 +181,22 @@ export async function deleteTableRowsAction(input: {
   primaryKeys: Array<Record<string, PostgresValue>>;
 }): Promise<{ ok: boolean; deletedCount: number; error?: string }> {
   await requireSession();
-  return deletePostgresRows(input);
+  const activeDbId = await getActiveDatabaseId();
+  return deletePostgresRows(input, activeDbId);
 }
 
 export async function getSchemaGraphAction(): Promise<SchemaGraphResult> {
   await requireSession();
-  return fetchSchemaGraph();
+  const activeDbId = await getActiveDatabaseId();
+  return fetchSchemaGraph(activeDbId);
 }
 
 export async function generateBackupAction(
   options: BackupOptions
 ): Promise<BackupResult> {
   await requireSession();
-  return generatePostgresBackup(options);
+  const activeDbId = await getActiveDatabaseId();
+  return generatePostgresBackup(options, activeDbId);
 }
 
 export async function restoreSqlAction(input: {
@@ -168,6 +204,7 @@ export async function restoreSqlAction(input: {
   singleTransaction: boolean;
 }): Promise<RestoreResult> {
   await requireSession();
+  const activeDbId = await getActiveDatabaseId();
 
   if (typeof input?.sql !== "string") {
     return {
@@ -187,15 +224,19 @@ export async function restoreSqlAction(input: {
     };
   }
 
-  return restorePostgresSql({
-    sql: input.sql,
-    singleTransaction: Boolean(input.singleTransaction),
-  });
+  return restorePostgresSql(
+    {
+      sql: input.sql,
+      singleTransaction: Boolean(input.singleTransaction),
+    },
+    activeDbId
+  );
 }
 
 export async function getActivityStatsAction(): Promise<ActivityAndStatsPayload> {
   await requireSession();
-  return fetchActivityAndStats();
+  const activeDbId = await getActiveDatabaseId();
+  return fetchActivityAndStats(activeDbId);
 }
 
 export async function signalBackendPidAction(input: {
@@ -203,5 +244,6 @@ export async function signalBackendPidAction(input: {
   mode: "cancel" | "terminate";
 }): Promise<{ ok: boolean; signalled?: boolean; error?: string }> {
   await requireSession();
-  return signalPostgresBackend(input);
+  const activeDbId = await getActiveDatabaseId();
+  return signalPostgresBackend(input, activeDbId);
 }

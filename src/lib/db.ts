@@ -5,12 +5,18 @@ import {
   type FieldDef,
   type QueryResult,
 } from "pg";
-import { getEnvConfig, getEnvStatus } from "@/lib/env";
+import {
+  getConfiguredDatabases,
+  getDatabaseConfig,
+  getEnvStatus,
+} from "@/lib/env";
 import type {
   ActivityAndStatsPayload,
   ActivityProcess,
   BackupOptions,
   BackupResult,
+  DatabaseHealthStatus,
+  DatabaseId,
   ForeignKeyEdge,
   PgExtensionInfo,
   PgRoleInfo,
@@ -34,7 +40,7 @@ const MAX_DELETE_BATCH = 1000;
 const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
 const MAX_BACKUP_ROWS = 100_000;
 const INSERT_BATCH_SIZE = 100;
-const POOL_KEY = Symbol.for("pgsa.pg.pool");
+const POOL_KEY = Symbol.for("pgsa.pg.pools");
 
 class BackupLimitError extends Error {
   constructor(message: string) {
@@ -49,7 +55,7 @@ interface CachedPoolEntry {
 }
 
 const globalForPg = globalThis as typeof globalThis & {
-  [POOL_KEY]?: CachedPoolEntry;
+  [POOL_KEY]?: Map<DatabaseId, CachedPoolEntry>;
 };
 
 const OID_TO_TYPE: Record<number, PostgresDataType> = {
@@ -95,11 +101,19 @@ const OID_TO_TYPE: Record<number, PostgresDataType> = {
   3807: "jsonb[]",
 };
 
-function getPool(): Pool {
-  const { databaseUrl } = getEnvConfig();
-  const cached = globalForPg[POOL_KEY];
+function getPoolMap(): Map<DatabaseId, CachedPoolEntry> {
+  if (!globalForPg[POOL_KEY]) {
+    globalForPg[POOL_KEY] = new Map<DatabaseId, CachedPoolEntry>();
+  }
+  return globalForPg[POOL_KEY];
+}
 
-  if (cached && cached.connectionString === databaseUrl) {
+function getPool(dbId: DatabaseId = "db1"): Pool {
+  const { id, connectionString } = getDatabaseConfig(dbId);
+  const poolMap = getPoolMap();
+  const cached = poolMap.get(id);
+
+  if (cached && cached.connectionString === connectionString) {
     return cached.pool;
   }
 
@@ -108,7 +122,7 @@ function getPool(): Pool {
   }
 
   const pool = new Pool({
-    connectionString: databaseUrl,
+    connectionString,
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 4_000,
@@ -116,13 +130,13 @@ function getPool(): Pool {
   });
 
   pool.on("error", (err) => {
-    console.error("[pgsa-db] idle pool client error:", err.message);
+    console.error(`[pgsa-db:${id}] idle pool client error:`, err.message);
   });
 
-  globalForPg[POOL_KEY] = {
-    connectionString: databaseUrl,
+  poolMap.set(id, {
+    connectionString,
     pool,
-  };
+  });
 
   return pool;
 }
@@ -661,7 +675,9 @@ async function resolveExactTableCounts(
   return counts;
 }
 
-export async function fetchSchemaCatalog(): Promise<{
+export async function fetchSchemaCatalog(
+  dbId: DatabaseId = "db1"
+): Promise<{
   ok: boolean;
   tables: TableSchema[];
   error?: string;
@@ -676,7 +692,7 @@ export async function fetchSchemaCatalog(): Promise<{
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
     const [tablesRes, columnsRes, pkRes, fkRes] = await Promise.all([
       pool.query<{
         schema_name: string;
@@ -859,7 +875,9 @@ function fkActionLabel(code: string): string {
   }
 }
 
-export async function fetchSchemaGraph(): Promise<SchemaGraphResult> {
+export async function fetchSchemaGraph(
+  dbId: DatabaseId = "db1"
+): Promise<SchemaGraphResult> {
   const emptyGraph = { tables: [], edges: [], schemas: [] };
   const status = getEnvStatus();
   if (!status.configured) {
@@ -871,7 +889,7 @@ export async function fetchSchemaGraph(): Promise<SchemaGraphResult> {
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
     const [tablesRes, colsRes, pkRes, fkRes] = await Promise.all([
       pool.query<{
         schema_name: string;
@@ -1103,7 +1121,8 @@ export async function fetchSchemaGraph(): Promise<SchemaGraphResult> {
 }
 
 export async function executePostgresQuery(
-  sql: string
+  sql: string,
+  dbId: DatabaseId = "db1"
 ): Promise<QueryExecutionResult> {
   const status = getEnvStatus();
   if (!status.configured) {
@@ -1134,7 +1153,7 @@ export async function executePostgresQuery(
   const startedAt = performance.now();
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
     const rawResult = (await pool.query(trimmed)) as
       | QueryResult
       | QueryResult[];
@@ -1351,15 +1370,18 @@ function prepareCellParameter(
   return value;
 }
 
-export async function browseTableRows(input: {
-  schema: string;
-  table: string;
-  page?: number;
-  pageSize?: number;
-  sortColumn?: string;
-  sortDirection?: "asc" | "desc";
-  search?: string;
-}): Promise<QueryExecutionResult> {
+export async function browseTableRows(
+  input: {
+    schema: string;
+    table: string;
+    page?: number;
+    pageSize?: number;
+    sortColumn?: string;
+    sortDirection?: "asc" | "desc";
+    search?: string;
+  },
+  dbId: DatabaseId = "db1"
+): Promise<QueryExecutionResult> {
   const status = getEnvStatus();
   if (!status.configured) {
     return {
@@ -1390,7 +1412,7 @@ export async function browseTableRows(input: {
   const startedAt = performance.now();
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
 
     const tableMetaRes = await pool.query<{
       schema_name: string;
@@ -1597,12 +1619,15 @@ export async function browseTableRows(input: {
   }
 }
 
-export async function updatePostgresCell(input: {
-  table: string;
-  primaryKey: Record<string, PostgresValue>;
-  column: string;
-  value: PostgresValue;
-}): Promise<{ ok: boolean; error?: string; value?: PostgresValue }> {
+export async function updatePostgresCell(
+  input: {
+    table: string;
+    primaryKey: Record<string, PostgresValue>;
+    column: string;
+    value: PostgresValue;
+  },
+  dbId: DatabaseId = "db1"
+): Promise<{ ok: boolean; error?: string; value?: PostgresValue }> {
   const status = getEnvStatus();
   if (!status.configured) {
     return {
@@ -1627,7 +1652,7 @@ export async function updatePostgresCell(input: {
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
 
     const tableRes = await pool.query<{ table_type: string }>(
       `SELECT table_type
@@ -1757,10 +1782,13 @@ export async function updatePostgresCell(input: {
   }
 }
 
-export async function insertPostgresRow(input: {
-  table: string;
-  values: Record<string, PostgresValue | undefined>;
-}): Promise<{ ok: boolean; row?: PostgresRow; error?: string }> {
+export async function insertPostgresRow(
+  input: {
+    table: string;
+    values: Record<string, PostgresValue | undefined>;
+  },
+  dbId: DatabaseId = "db1"
+): Promise<{ ok: boolean; row?: PostgresRow; error?: string }> {
   const status = getEnvStatus();
   if (!status.configured) {
     return {
@@ -1778,7 +1806,7 @@ export async function insertPostgresRow(input: {
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
 
     const tableRes = await pool.query<{ table_type: string }>(
       `SELECT table_type
@@ -1890,10 +1918,13 @@ export async function insertPostgresRow(input: {
   }
 }
 
-export async function deletePostgresRows(input: {
-  table: string;
-  primaryKeys: Array<Record<string, PostgresValue>>;
-}): Promise<{ ok: boolean; deletedCount: number; error?: string }> {
+export async function deletePostgresRows(
+  input: {
+    table: string;
+    primaryKeys: Array<Record<string, PostgresValue>>;
+  },
+  dbId: DatabaseId = "db1"
+): Promise<{ ok: boolean; deletedCount: number; error?: string }> {
   const status = getEnvStatus();
   if (!status.configured) {
     return {
@@ -1928,7 +1959,7 @@ export async function deletePostgresRows(input: {
     };
   }
 
-  const pool = getPool();
+  const pool = getPool(dbId);
 
   let pkColumns: string[];
   try {
@@ -2154,7 +2185,8 @@ function sortTablesTopologically(
 }
 
 export async function generatePostgresBackup(
-  options: BackupOptions
+  options: BackupOptions,
+  dbId: DatabaseId = "db1"
 ): Promise<BackupResult> {
   const emptyBackup = (error: string): BackupResult => ({
     ok: false,
@@ -2182,7 +2214,7 @@ export async function generatePostgresBackup(
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
 
     const [metaRes, allTablesRes] = await Promise.all([
       pool.query<{ database_name: string; server_version: string }>(
@@ -2815,10 +2847,13 @@ export async function generatePostgresBackup(
   }
 }
 
-export async function restorePostgresSql(input: {
-  sql: string;
-  singleTransaction: boolean;
-}): Promise<RestoreResult> {
+export async function restorePostgresSql(
+  input: {
+    sql: string;
+    singleTransaction: boolean;
+  },
+  dbId: DatabaseId = "db1"
+): Promise<RestoreResult> {
   const status = getEnvStatus();
   if (!status.configured) {
     return {
@@ -2848,7 +2883,7 @@ export async function restorePostgresSql(input: {
     };
   }
 
-  const pool = getPool();
+  const pool = getPool(dbId);
   const client = await pool.connect();
   const startedAt = performance.now();
   let statementsExecuted = 0;
@@ -2906,7 +2941,9 @@ function toIsoStringOrNull(value: unknown): string | null {
   return String(value);
 }
 
-export async function fetchActivityAndStats(): Promise<ActivityAndStatsPayload> {
+export async function fetchActivityAndStats(
+  dbId: DatabaseId = "db1"
+): Promise<ActivityAndStatsPayload> {
   const emptyPayload = (error: string): ActivityAndStatsPayload => ({
     ok: false,
     currentPid: 0,
@@ -2927,7 +2964,7 @@ export async function fetchActivityAndStats(): Promise<ActivityAndStatsPayload> 
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
     const [dbRes, activityRes, tableStatsRes, rolesRes, extRes] =
       await Promise.all([
         pool.query<{
@@ -3102,10 +3139,13 @@ export async function fetchActivityAndStats(): Promise<ActivityAndStatsPayload> 
   }
 }
 
-export async function signalPostgresBackend(input: {
-  pid: number;
-  mode: "cancel" | "terminate";
-}): Promise<{ ok: boolean; signalled?: boolean; error?: string }> {
+export async function signalPostgresBackend(
+  input: {
+    pid: number;
+    mode: "cancel" | "terminate";
+  },
+  dbId: DatabaseId = "db1"
+): Promise<{ ok: boolean; signalled?: boolean; error?: string }> {
   const status = getEnvStatus();
   if (!status.configured) {
     return {
@@ -3129,7 +3169,7 @@ export async function signalPostgresBackend(input: {
   }
 
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
     const res = await pool.query<{ is_self: boolean; signalled: boolean }>(
       `SELECT
          ($1::int = pg_backend_pid()) AS is_self,
@@ -3167,7 +3207,9 @@ export async function signalPostgresBackend(input: {
   }
 }
 
-export async function pingPostgres(): Promise<{
+export async function pingPostgres(
+  dbId: DatabaseId = "db1"
+): Promise<{
   ok: boolean;
   latencyMs?: number;
   error?: string;
@@ -3183,7 +3225,7 @@ export async function pingPostgres(): Promise<{
   const startedAt = performance.now();
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
-    const pool = getPool();
+    const pool = getPool(dbId);
     await Promise.race([
       pool.query("SELECT 1"),
       new Promise<never>((_, reject) => {
@@ -3211,4 +3253,24 @@ export async function pingPostgres(): Promise<{
       clearTimeout(timeoutId);
     }
   }
+}
+
+export async function pingAllDatabases(): Promise<DatabaseHealthStatus[]> {
+  const configured = getConfiguredDatabases();
+  return Promise.all(
+    configured.map(async (db) => {
+      const result = await pingPostgres(db.id);
+      return {
+        id: db.id,
+        label: db.label,
+        database: db.database,
+        host: db.host,
+        port: db.port,
+        sslMode: db.sslMode,
+        ok: result.ok,
+        latencyMs: result.latencyMs,
+        error: result.error,
+      };
+    })
+  );
 }
